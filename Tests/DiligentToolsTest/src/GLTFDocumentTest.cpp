@@ -25,10 +25,16 @@
  */
 
 #include "GLTFDocument.hpp"
+#include "FileSystem.hpp"
+#include "FileWrapper.hpp"
+
+#define TINYGLTF_NO_STB_IMAGE
+#define TINYGLTF_NO_STB_IMAGE_WRITE
 #include "../../../ThirdParty/tinygltf/tiny_gltf.h"
 
 #include "gtest/gtest.h"
 
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -99,6 +105,223 @@ private:
         return nullptr;
     }
 };
+
+TEST(Tools_GLTFDocument, SelectsParserFromContents)
+{
+    tinygltf::Model SourceModel;
+    SourceModel.asset.version = "2.0";
+    SourceModel.nodes.emplace_back();
+    SourceModel.nodes.back().name = "URI test node";
+
+    tinygltf::TinyGLTF Writer;
+    std::ostringstream JSONStream;
+    std::ostringstream GLBStream;
+    ASSERT_TRUE(Writer.WriteGltfSceneToStream(&SourceModel, JSONStream, false, false));
+    ASSERT_TRUE(Writer.WriteGltfSceneToStream(&SourceModel, GLBStream, false, true));
+    const std::string JSONData = JSONStream.str();
+    const std::string GLBData  = GLBStream.str();
+
+    struct URICase
+    {
+        const char* URI;
+        bool        Binary;
+    };
+    const URICase Cases[] = {
+        {"download/123", true},
+        {"download/123", false},
+        {"model.gltf#draft.glb", true},
+        {"model.glb#draft.gltf", false},
+        {"collection.gltf#draft/model.glb", true},
+        {"input.gltf", true},
+        {"input.glb", false},
+        {"input.glb", true},
+        {"input.GLB", true},
+        {"input.GlB", true},
+        {"model#1.glb", true},
+        {"folder#draft/file.glb", true},
+        {"models#draft/model#1.GlB", true},
+        {"model.v1#part.glb", true},
+        {"model#1.glb#scene", true},
+        {"model#1.GlB#scene", true},
+        {"input.glb#scene/mesh.gltf", true},
+        {"input.glb?revision=1", true},
+        {"input.glb#scene", true},
+        {"memory://assets/input.GlB?revision=1#scene", true},
+        {"input.glb?download=input.gltf", true},
+        {"input.glb#scene?download=input.gltf", true},
+        {"input.gltf", false},
+        {"input.GLTF?revision=1#scene", false},
+        {"input.gltf?download=input.glb", false},
+        {"input.gltf#input.glb", false},
+        {"input.glb.backup", false},
+        {"x?download=input.glb", false},
+    };
+    for (const URICase& Case : Cases)
+    {
+        SCOPED_TRACE(Case.URI);
+
+        // The root identity reaches the callback unchanged, exactly once.
+        const std::string& Data = Case.Binary ? GLBData : JSONData;
+        InMemoryGLTFFiles  Files;
+        Files.Files.emplace(Case.URI, std::vector<unsigned char>{Data.begin(), Data.end()});
+
+        GLTF::DocumentLoadInfo LoadInfo;
+        LoadInfo.FileName           = Case.URI;
+        LoadInfo.DecodeImages       = false;
+        LoadInfo.FileExistsCallback = [&Files](const char* FilePath) //
+        {
+            return Files.FileExists(FilePath);
+        };
+        LoadInfo.ReadWholeFileCallback = [&Files](const char* FilePath, std::vector<unsigned char>& FileData, std::string& Error) //
+        {
+            return Files.ReadWholeFile(FilePath, FileData, Error);
+        };
+
+        GLTF::Document         Document{LoadInfo};
+        const tinygltf::Model& Model = Document.GetModel();
+        EXPECT_EQ(Model.asset.version, SourceModel.asset.version);
+        ASSERT_EQ(Model.nodes.size(), 1u);
+        EXPECT_EQ(Model.nodes[0].name, SourceModel.nodes[0].name);
+        ASSERT_EQ(Files.ReadRequests.size(), 1u);
+        EXPECT_EQ(Files.ReadRequests[0], Case.URI);
+    }
+}
+
+TEST(Tools_GLTFDocument, LoadsGLBFromFilesystemPathWithHash)
+{
+    tinygltf::Model SourceModel;
+    SourceModel.asset.version = "2.0";
+    SourceModel.nodes.emplace_back();
+    SourceModel.nodes.back().name = "Filesystem test node";
+
+    tinygltf::TinyGLTF Writer;
+    std::ostringstream Stream;
+    ASSERT_TRUE(Writer.WriteGltfSceneToStream(&SourceModel, Stream, false, true));
+    const std::string Data     = Stream.str();
+    const char* const FileName = "GLTFDocumentTest_model#1.GlB";
+    ASSERT_FALSE(FileSystem::FileExists(FileName));
+    struct FileCleanup
+    {
+        const char* FileName;
+        ~FileCleanup()
+        {
+            FileSystem::DeleteFile(FileName);
+        }
+    } Cleanup{FileName};
+    ASSERT_TRUE(FileWrapper::WriteFile(FileName, Data.data(), Data.size()));
+
+    GLTF::DocumentLoadInfo LoadInfo;
+    LoadInfo.FileName     = FileName;
+    LoadInfo.DecodeImages = false;
+    GLTF::Document         Document{LoadInfo};
+    const tinygltf::Model& Model = Document.GetModel();
+    EXPECT_EQ(Model.asset.version, SourceModel.asset.version);
+    ASSERT_EQ(Model.nodes.size(), 1u);
+    EXPECT_EQ(Model.nodes[0].name, SourceModel.nodes[0].name);
+}
+
+TEST(Tools_GLTFDocument, ResolvesRelativeBufferFromDirectoryWithHash)
+{
+    const char* const                FileName   = "models#draft/model#1.gltf";
+    const char* const                BufferName = "models#draft/data/mesh.bin";
+    const std::vector<unsigned char> BufferData{1, 2, 3, 4};
+    InMemoryGLTFFiles                Files;
+    Files.Files.emplace(
+        FileName,
+        MakeBytes(R"({
+            "asset": {"version": "2.0"},
+            "buffers": [{"uri": "data/mesh.bin", "byteLength": 4}]
+        })"));
+    Files.Files.emplace(BufferName, BufferData);
+
+    GLTF::DocumentLoadInfo LoadInfo;
+    LoadInfo.FileName           = FileName;
+    LoadInfo.DecodeImages       = false;
+    LoadInfo.FileExistsCallback = [&Files](const char* FilePath) //
+    {
+        return Files.FileExists(FilePath);
+    };
+    LoadInfo.ReadWholeFileCallback = [&Files](const char* FilePath, std::vector<unsigned char>& Data, std::string& Error) //
+    {
+        return Files.ReadWholeFile(FilePath, Data, Error);
+    };
+
+    GLTF::Document         Document{LoadInfo};
+    const tinygltf::Model& Model = Document.GetModel();
+    ASSERT_EQ(Model.buffers.size(), 1u);
+    EXPECT_EQ(Model.buffers[0].data, BufferData);
+    ASSERT_EQ(Files.ReadRequests.size(), 2u);
+    EXPECT_EQ(Files.ReadRequests[0], FileName);
+    EXPECT_EQ(Files.ReadRequests[1], BufferName);
+}
+
+TEST(Tools_GLTFDocument, PreservesReferenceStructureWhenDecodingExternalPaths)
+{
+    struct ReferenceCase
+    {
+        const char* URI;
+        const char* Decoded;
+    };
+    const ReferenceCase Cases[] = {
+        {"?variant=mesh%3Amain", "?variant=mesh:main"},
+        {"#mesh%3Amain", "#mesh:main"},
+        {"?variant=mesh:main", "?variant=mesh:main"},
+        {"?variant=mesh%3Amain#part%3Aone", "?variant=mesh:main#part:one"},
+        {"texture.png?variant=mesh%3Amain", "texture.png?variant=mesh:main"},
+        {"texture.png#mesh%3Amain", "texture.png#mesh:main"},
+        {"image%3Ared.png", "./image:red.png"},
+        {"image%3Ared.png?variant=mesh:main", "./image:red.png?variant=mesh:main"},
+        {"image%3Ared.png#mesh:main", "./image:red.png#mesh:main"},
+        {"folder%3Ared/image.png", "./folder:red/image.png"},
+        {"folder/image%3Ared.png", "folder/image:red.png"},
+        {"C%3Aimage.png", "./C:image.png"},
+        {"C:/image.png", "C:/image.png"},
+        {"https://host/image.png?variant=mesh%3Amain", "https://host/image.png?variant=mesh:main"},
+        {"package:mesh%2Fdata", "package:mesh/data"},
+        {"//host/image%3Ared.png", "//host/image:red.png"},
+        {"/image%3Ared.png", "/image:red.png"},
+        {"./image%3Ared.png", "./image:red.png"},
+        {"image%253Ared+blue.png", "image%3Ared+blue.png"},
+        // Escaped delimiters belong to the authored path, not its query/fragment.
+        {"image%3Fred%3Amain.png", "./image?red:main.png"},
+        {"image%23red%3Amain.png", "./image#red:main.png"},
+        {"folder%2Fimage%3Ared.png", "folder/image:red.png"},
+    };
+    for (const ReferenceCase& Case : Cases)
+    {
+        SCOPED_TRACE(Case.URI);
+        const std::string Root = "https://host/assets/model.gltf";
+        const std::string JSON =
+            std::string{R"({"asset":{"version":"2.0"},"buffers":[{"byteLength":4,"uri":")"} + Case.URI +
+            R"("}],"images":[{"uri":")" + Case.URI + R"("}],"textures":[{"source":0}]})";
+        std::vector<std::string> ReadRequests;
+        std::vector<std::string> ExistsRequests;
+        GLTF::DocumentLoadInfo   LoadInfo;
+        LoadInfo.FileName             = Root.c_str();
+        LoadInfo.DecodeImages         = false;
+        LoadInfo.ResolveExternalPaths = false;
+        LoadInfo.FileExistsCallback   = [&](const char* Path) {
+            ExistsRequests.emplace_back(Path);
+            return true;
+        };
+        LoadInfo.ReadWholeFileCallback = [&](const char* Path, std::vector<unsigned char>& Data, std::string&) {
+            ReadRequests.emplace_back(Path);
+            if (Path == Root)
+                Data.assign(JSON.begin(), JSON.end());
+            else
+                Data = {1, 2, 3, 4};
+            return true;
+        };
+        GLTF::Document Document{LoadInfo};
+        EXPECT_EQ(ExistsRequests, (std::vector<std::string>{Case.Decoded}));
+        EXPECT_EQ(ReadRequests, (std::vector<std::string>{Root, Case.Decoded}));
+        ASSERT_EQ(Document.GetModel().buffers.size(), 1u);
+        EXPECT_EQ(Document.GetModel().buffers[0].data, (std::vector<unsigned char>{1, 2, 3, 4}));
+        GLTF::TextureSourceInfo Source;
+        ASSERT_TRUE(Document.GetTextureSourceInfo(0, Source, false));
+        EXPECT_EQ(Source.URI, Case.Decoded);
+    }
+}
 
 TEST(Tools_GLTFDocument, KeepsEmbeddedImageDataInBufferWhenDecodeImagesIsFalse)
 {

@@ -33,12 +33,12 @@
 
 #include "Image.h"
 
+#include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <initializer_list>
-#include <string>
 #include <utility>
-#include <vector>
 
 namespace Diligent
 {
@@ -137,30 +137,6 @@ tinygltf::Parameter MakeCoreTextureParameter(int TextureIndex, int TexCoord)
     return Parameter;
 }
 
-std::string MakeGltfWithMaterials(const char* Materials)
-{
-    return std::string{R"({"asset":{"version":"2.0"},"materials":)"} + Materials + "}";
-}
-
-GLTF::Model LoadModelFromString(const std::string& Gltf)
-{
-    GLTF::ModelCreateInfo CI;
-    CI.FileName = "memory.gltf";
-    CI.FileExistsCallback =
-        [](const char*) //
-    {
-        return true;
-    };
-    CI.ReadWholeFileCallback =
-        [Gltf](const char*, std::vector<unsigned char>& Data, std::string&) //
-    {
-        Data.assign(Gltf.begin(), Gltf.end());
-        return true;
-    };
-
-    return GLTF::Model{nullptr, nullptr, CI};
-}
-
 void ExpectTextureUVTransform(const GLTF::Material& Material,
                               Uint32                TextureAttribIndex,
                               const float2&         Scale,
@@ -217,6 +193,169 @@ TEST(Tools_GLTFLoader, MSFTTextureDDSRejectsNonDDSImageData)
     const tinygltf::Texture Texture = CreateDDSTexture(1);
 
     EXPECT_EQ(GLTF::MSFTTextureDDS::GetSource(Texture, Model), -1);
+}
+
+// The default layout keeps both tangent signs. A custom xyz layout still drops only w.
+TEST(Tools_GLTFLoader, TangentHandedness)
+{
+    const std::vector<float> Tangents{1, 0, 0, 1, 0, 1, 0, -1};
+    const std::vector<float> Directions{1, 0, 0, 0, 1, 0};
+
+    const GLTF::VertexAttributeDesc LegacyTangent{GLTF::TangentAttributeName, 0, VT_FLOAT32, 3};
+    for (Uint32 Components : {4u, 3u})
+    {
+        SCOPED_TRACE(Components);
+        GLTF::ModelCreateInfo CreateInfo;
+        if (Components == 3)
+        {
+            CreateInfo.VertexAttributes    = &LegacyTangent;
+            CreateInfo.NumVertexAttributes = 1;
+        }
+
+        GLTF::Model Model{CreateInfo};
+        Uint32      Index = 0;
+        while (Index < Model.GetNumVertexAttributes() && std::strcmp(Model.GetVertexAttribute(Index).Name, GLTF::TangentAttributeName) != 0)
+        {
+            ++Index;
+        }
+        ASSERT_LT(Index, Model.GetNumVertexAttributes());
+
+        InputLayoutDescX Layout = GLTF::VertexAttributesToInputLayout(&Model.GetVertexAttribute(0), Model.GetNumVertexAttributes());
+        Layout.ResolveAutoOffsetsAndStrides();
+        const LayoutElement& Tangent = Layout[Index];
+        ASSERT_EQ(Tangent.ValueType, VT_FLOAT32);
+        ASSERT_EQ(Tangent.NumComponents, Components);
+        ASSERT_EQ(Tangent.Stride, Components * sizeof(float));
+
+        std::vector<float> Packed(2 * Components);
+        ASSERT_TRUE(GLTF::VertexDataConverter::Write({Tangents.data(), VT_FLOAT32, 4, sizeof(float4),
+                                                      Packed.data(), Tangent.ValueType, Tangent.NumComponents, Tangent.Stride,
+                                                      2, false}));
+        EXPECT_EQ(Packed, Components == 4 ? Tangents : Directions);
+    }
+}
+
+// Match normalized vertex fetch to the selected encoding without normalizing joint indices.
+TEST(Tools_GLTFLoader, VertexAttributeNormalization)
+{
+    const GLTF::VertexAttributeDesc Attributes[] = {
+        {GLTF::TangentAttributeName, 0, VT_INT16, 4, nullptr, true},
+        {GLTF::VertexColorAttributeName, 0, VT_UINT8, 4, nullptr, true},
+        {GLTF::JointsAttributeName, 0, VT_UINT16, 4},
+        {"JOINTS_1", 0, VT_UINT8, 4},
+    };
+    InputLayoutDescX Layout = GLTF::VertexAttributesToInputLayout(Attributes, std::size(Attributes));
+    Layout.ResolveAutoOffsetsAndStrides();
+    EXPECT_TRUE(Layout[0].IsNormalized);
+    EXPECT_TRUE(Layout[1].IsNormalized);
+    EXPECT_FALSE(Layout[2].IsNormalized);
+    EXPECT_FALSE(Layout[3].IsNormalized);
+    EXPECT_EQ(Layout[0].Stride, 24u);
+
+    GLTF::ModelCreateInfo CreateInfo;
+    CreateInfo.VertexAttributes    = Attributes;
+    CreateInfo.NumVertexAttributes = static_cast<Uint32>(std::size(Attributes));
+    const GLTF::Model Model{CreateInfo};
+    for (size_t i = 0; i < std::size(Attributes); ++i)
+    {
+        EXPECT_EQ(Model.GetVertexAttribute(i).IsNormalized, Attributes[i].IsNormalized);
+    }
+}
+
+// The model and input layout ignore unsupported normalization without changing the caller's descriptors.
+TEST(Tools_GLTFLoader, IgnoresUnsupportedVertexNormalization)
+{
+    for (const VALUE_TYPE Type : {VT_FLOAT16, VT_FLOAT32, VT_INT32, VT_UINT32})
+    {
+        SCOPED_TRACE(Type);
+        const GLTF::VertexAttributeDesc Attrib{"CUSTOM", 0, Type, 4, nullptr, true};
+        GLTF::ModelCreateInfo           CreateInfo;
+        CreateInfo.VertexAttributes    = &Attrib;
+        CreateInfo.NumVertexAttributes = 1;
+
+        const GLTF::Model      Model{CreateInfo};
+        const InputLayoutDescX Layout = GLTF::VertexAttributesToInputLayout(&Attrib, 1);
+        EXPECT_FALSE(Model.GetVertexAttribute(0).IsNormalized);
+        EXPECT_FALSE(Layout[0].IsNormalized);
+        EXPECT_EQ(Layout[0].ValueType, Type);
+        EXPECT_TRUE(Attrib.IsNormalized);
+    }
+}
+
+// Read interleaved VEC3 and VEC4 into float and packed attributes. Only missing signs and alpha use defaults.
+TEST(Tools_GLTFLoader, DefaultVertexComponents)
+{
+    struct Vertex
+    {
+        float Tangent[4];
+        Uint8 Color[4];
+    };
+    const Vertex Vertices[] = {
+        {{1, 0, 0, -1}, {255, 0, 128, 0}},
+        {{0, 1, 0, 1}, {0, 255, 0, 64}},
+    };
+
+    struct PackedVertex
+    {
+        std::array<Int16, 4> Tangent;
+        std::array<Uint8, 4> Color;
+    };
+    const PackedVertex              Defaults{{32767, 0, 0, 32767}, {255, 255, 255, 255}};
+    const GLTF::VertexAttributeDesc PackedTangent{GLTF::TangentAttributeName, 0, VT_INT16, 4, Defaults.Tangent.data(), true};
+    const GLTF::VertexAttributeDesc PackedColor{GLTF::VertexColorAttributeName, 0, VT_UINT8, 4, Defaults.Color.data(), true};
+
+    tinygltf::Model   Source;
+    tinygltf::Buffer& Buffer = Source.buffers.emplace_back();
+    Buffer.data.resize(sizeof(Vertices));
+    std::memcpy(Buffer.data.data(), Vertices, sizeof(Vertices));
+
+    tinygltf::BufferView& View = Source.bufferViews.emplace_back();
+    View.buffer                = 0;
+    View.byteLength            = sizeof(Vertices);
+    View.byteStride            = sizeof(Vertex);
+
+    tinygltf::Accessor& Accessor = Source.accessors.emplace_back();
+    Accessor.bufferView          = 0;
+    Accessor.count               = 2;
+    const GLTF::TinyGltfModelView Model{Source};
+
+    for (const int Type : {TINYGLTF_TYPE_VEC3, TINYGLTF_TYPE_VEC4})
+    {
+        SCOPED_TRACE(Type);
+        Accessor.type                 = Type;
+        const bool HasFourthComponent = Type == TINYGLTF_TYPE_VEC4;
+
+        float4       Tangents[2] = {};
+        float4       Colors[2]   = {};
+        PackedVertex Packed[2]   = {};
+        for (const GLTF::VertexAttributeDesc& Attrib : GLTF::DefaultVertexAttributes)
+        {
+            const bool IsTangent = std::strcmp(Attrib.Name, GLTF::TangentAttributeName) == 0;
+            if (!IsTangent && std::strcmp(Attrib.Name, GLTF::VertexColorAttributeName) != 0)
+            {
+                continue;
+            }
+
+            Accessor.byteOffset    = IsTangent ? offsetof(Vertex, Tangent) : offsetof(Vertex, Color);
+            Accessor.componentType = IsTangent ? TINYGLTF_COMPONENT_TYPE_FLOAT : TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE;
+            Accessor.normalized    = !IsTangent;
+            ASSERT_TRUE(GLTF::WriteVertexAttribute(GLTF::GetGltfDataInfo(Model, 0), Attrib,
+                                                   IsTangent ? Tangents : Colors, sizeof(float4), 2));
+            void* const pPacked = IsTangent ? static_cast<void*>(Packed[0].Tangent.data()) : Packed[0].Color.data();
+            ASSERT_TRUE(GLTF::WriteVertexAttribute(GLTF::GetGltfDataInfo(Model, 0), IsTangent ? PackedTangent : PackedColor,
+                                                   pPacked, sizeof(PackedVertex), 2));
+        }
+
+        EXPECT_EQ(Tangents[0], float4(1, 0, 0, HasFourthComponent ? -1.f : 1.f));
+        EXPECT_EQ(Tangents[1], float4(0, 1, 0, 1));
+        EXPECT_EQ(Colors[0], float4(1, 0, 128.f / 255.f, HasFourthComponent ? 0.f : 1.f));
+        EXPECT_EQ(Colors[1], float4(0, 1, 0, HasFourthComponent ? 64.f / 255.f : 1.f));
+        const Int16 Sign = HasFourthComponent ? -32767 : 32767;
+        EXPECT_EQ(Packed[0].Tangent, (std::array<Int16, 4>{32767, 0, 0, Sign}));
+        EXPECT_EQ(Packed[1].Tangent, (std::array<Int16, 4>{0, 32767, 0, 32767}));
+        EXPECT_EQ(Packed[0].Color, (std::array<Uint8, 4>{255, 0, 128, HasFourthComponent ? Uint8{0} : Uint8{255}}));
+        EXPECT_EQ(Packed[1].Color, (std::array<Uint8, 4>{0, 255, 0, HasFourthComponent ? Uint8{64} : Uint8{255}}));
+    }
 }
 
 TEST(Tools_GLTFLoader, AnimationSamplerOutputsPreserveTypeAndUseTightlyPackedStorage)
@@ -651,6 +790,96 @@ TEST(Tools_GLTFLoader, MaterialBuilderResetsTextureTransformComponents)
     EXPECT_FLOAT_EQ(Attribs.VBias, 0.f);
 }
 
+// Opaque metallic-roughness materials can specify IOR independently of transmission.
+TEST(Tools_GLTFLoader, LoadsIORWithoutTransmission)
+{
+    const tinygltf::Model Model;
+    EXPECT_FLOAT_EQ(GLTF::LoadMaterial(Model, tinygltf::Material{}).Attribs.IOR, 1.5f);
+
+    for (const double IOR : {1.76, 0.0})
+    {
+        tinygltf::Value::Object Extension;
+        Extension.emplace("ior", tinygltf::Value{IOR});
+        tinygltf::Material Source;
+        Source.extensions.emplace("KHR_materials_ior", tinygltf::Value{std::move(Extension)});
+
+        const GLTF::Material Material = GLTF::LoadMaterial(Model, Source);
+        EXPECT_FLOAT_EQ(Material.Attribs.IOR, static_cast<float>(IOR));
+        EXPECT_FLOAT_EQ(Material.Attribs.Padding[0], 0.f);
+        EXPECT_FLOAT_EQ(Material.Attribs.Padding[1], 0.f);
+        EXPECT_EQ(Material.Transmission, nullptr);
+    }
+}
+
+TEST(Tools_GLTFLoader, TransmissionPreservesAlphaMode)
+{
+    struct TestCase
+    {
+        const char*                AlphaMode;
+        GLTF::Material::ALPHA_MODE ExpectedMode;
+        float                      TransmissionFactor;
+    };
+    const TestCase Cases[] = {
+        {nullptr, GLTF::Material::ALPHA_MODE_OPAQUE, 1.f},
+        {"OPAQUE", GLTF::Material::ALPHA_MODE_OPAQUE, 0.f},
+        {"MASK", GLTF::Material::ALPHA_MODE_MASK, 0.75f},
+        {"BLEND", GLTF::Material::ALPHA_MODE_BLEND, 0.5f},
+    };
+
+    const tinygltf::Model Model;
+    for (const TestCase& Case : Cases)
+    {
+        SCOPED_TRACE(Case.AlphaMode != nullptr ? Case.AlphaMode : "omitted");
+        tinygltf::Material Source;
+        if (Case.AlphaMode != nullptr)
+            Source.additionalValues["alphaMode"].string_value = Case.AlphaMode;
+        if (Case.ExpectedMode == GLTF::Material::ALPHA_MODE_MASK)
+            Source.additionalValues["alphaCutoff"].number_value = 0.25;
+
+        tinygltf::Value::Object Transmission;
+        Transmission.emplace("transmissionFactor", tinygltf::Value{static_cast<double>(Case.TransmissionFactor)});
+        Source.extensions.emplace("KHR_materials_transmission", tinygltf::Value{std::move(Transmission)});
+
+        const GLTF::Material Material = GLTF::LoadMaterial(Model, Source);
+        EXPECT_EQ(Material.Attribs.AlphaMode, Case.ExpectedMode);
+        if (Case.ExpectedMode == GLTF::Material::ALPHA_MODE_MASK)
+            EXPECT_FLOAT_EQ(Material.Attribs.AlphaCutoff, 0.25f);
+        ASSERT_NE(Material.Transmission, nullptr);
+        EXPECT_FLOAT_EQ(Material.Transmission->Factor, Case.TransmissionFactor);
+        EXPECT_FLOAT_EQ(Material.Attribs.IOR, 1.5f);
+    }
+}
+
+// Metallic-roughness materials use the default roughness unless the asset overrides it.
+TEST(Tools_GLTFLoader, MetallicRoughnessLoadsRoughnessFactor)
+{
+    const tinygltf::Model Model;
+    tinygltf::Material    Source;
+    EXPECT_FLOAT_EQ(GLTF::LoadMaterial(Model, Source).Attribs.RoughnessFactor, 1.f);
+
+    Source.values["roughnessFactor"].number_value = 0.25;
+    EXPECT_FLOAT_EQ(GLTF::LoadMaterial(Model, Source).Attribs.RoughnessFactor, 0.25f);
+}
+
+// An omitted occlusion strength defaults to one, while an explicit zero disables occlusion.
+TEST(Tools_GLTFLoader, OcclusionTextureStrength)
+{
+    tinygltf::Model Model;
+    Model.textures.resize(1);
+    tinygltf::Material Source;
+    EXPECT_FLOAT_EQ(GLTF::LoadMaterial(Model, Source).Attribs.OcclusionFactor, 1.f);
+
+    tinygltf::Parameter& Occlusion = Source.additionalValues[GLTF::OcclusionTextureName];
+    Occlusion                      = MakeCoreTextureParameter(0, 0);
+    EXPECT_FLOAT_EQ(GLTF::LoadMaterial(Model, Source).Attribs.OcclusionFactor, 1.f);
+
+    for (float Strength : {0.f, 0.5f, 1.f})
+    {
+        Occlusion.json_double_value["strength"] = Strength;
+        EXPECT_FLOAT_EQ(GLTF::LoadMaterial(Model, Source).Attribs.OcclusionFactor, Strength);
+    }
+}
+
 TEST(Tools_GLTFLoader, SpecularGlossinessLoadsFactors)
 {
     tinygltf::Value::Object Extension;
@@ -671,7 +900,7 @@ TEST(Tools_GLTFLoader, SpecularGlossinessLoadsFactors)
     EXPECT_FLOAT_EQ(Material.Attribs.SpecularFactor.x, 0.5f);
     EXPECT_FLOAT_EQ(Material.Attribs.SpecularFactor.y, 0.6f);
     EXPECT_FLOAT_EQ(Material.Attribs.SpecularFactor.z, 0.7f);
-    EXPECT_FLOAT_EQ(Material.Attribs.RoughnessFactor, 0.8f);
+    EXPECT_FLOAT_EQ(Material.Attribs.GlossinessFactor, 0.8f);
 }
 
 TEST(Tools_GLTFLoader, SpecularGlossinessUsesExtensionDefaultsInsteadOfCoreFallback)
@@ -703,7 +932,7 @@ TEST(Tools_GLTFLoader, SpecularGlossinessUsesExtensionDefaultsInsteadOfCoreFallb
     EXPECT_EQ(Material.Attribs.Workflow, GLTF::Material::PBR_WORKFLOW_SPEC_GLOSS);
     EXPECT_EQ(Material.Attribs.BaseColorFactor, (float4{1, 1, 1, 1}));
     EXPECT_EQ(Material.Attribs.SpecularFactor, (float3{1, 1, 1}));
-    EXPECT_FLOAT_EQ(Material.Attribs.RoughnessFactor, 1.f);
+    EXPECT_FLOAT_EQ(Material.Attribs.GlossinessFactor, 1.f);
     EXPECT_EQ(Material.GetTextureId(GLTF::DefaultDiffuseTextureAttribId), -1);
     EXPECT_EQ(Material.GetTextureId(GLTF::DefaultSpecularGlossinessTextureAttibId), -1);
     ExpectTextureUVTransform(Material, GLTF::DefaultDiffuseTextureAttribId, float2{1, 1}, 0);
@@ -818,93 +1047,6 @@ TEST(Tools_GLTFLoader, SpecularIsIgnoredForIncompatibleWorkflows)
     const GLTF::Material SpecGlossMaterial = GLTF::LoadMaterial(tinygltf::Model{}, SpecGlossSource);
     EXPECT_EQ(SpecGlossMaterial.Attribs.Workflow, GLTF::Material::PBR_WORKFLOW_SPEC_GLOSS);
     EXPECT_EQ(SpecGlossMaterial.Specular, nullptr);
-}
-
-TEST(Tools_GLTFLoader, TransmissionKeepsDefaultOpaqueAlphaMode)
-{
-    GLTF::Model Model = LoadModelFromString(MakeGltfWithMaterials(R"([
-        {
-            "extensions": {
-                "KHR_materials_transmission": {
-                    "transmissionFactor": 0.75
-                }
-            }
-        }
-    ])"));
-
-    ASSERT_EQ(Model.Materials.size(), size_t{1});
-    const GLTF::Material& Mat = Model.Materials[0];
-    ASSERT_NE(Mat.Transmission, nullptr);
-    EXPECT_EQ(Mat.Attribs.AlphaMode, GLTF::Material::ALPHA_MODE_OPAQUE);
-    EXPECT_FLOAT_EQ(Mat.Transmission->Factor, 0.75f);
-}
-
-TEST(Tools_GLTFLoader, TransmissionPreservesAuthoredAlphaMode)
-{
-    GLTF::Model Model = LoadModelFromString(MakeGltfWithMaterials(R"([
-        {
-            "alphaMode": "OPAQUE",
-            "extensions": {
-                "KHR_materials_transmission": {
-                    "transmissionFactor": 0.25
-                }
-            }
-        },
-        {
-            "alphaMode": "MASK",
-            "alphaCutoff": 0.37,
-            "extensions": {
-                "KHR_materials_transmission": {
-                    "transmissionFactor": 0.5
-                }
-            }
-        },
-        {
-            "alphaMode": "BLEND",
-            "extensions": {
-                "KHR_materials_transmission": {
-                    "transmissionFactor": 0.75
-                }
-            }
-        }
-    ])"));
-
-    ASSERT_EQ(Model.Materials.size(), size_t{3});
-    EXPECT_EQ(Model.Materials[0].Attribs.AlphaMode, GLTF::Material::ALPHA_MODE_OPAQUE);
-    EXPECT_EQ(Model.Materials[1].Attribs.AlphaMode, GLTF::Material::ALPHA_MODE_MASK);
-    EXPECT_FLOAT_EQ(Model.Materials[1].Attribs.AlphaCutoff, 0.37f);
-    EXPECT_EQ(Model.Materials[2].Attribs.AlphaMode, GLTF::Material::ALPHA_MODE_BLEND);
-
-    for (const GLTF::Material& Mat : Model.Materials)
-        ASSERT_NE(Mat.Transmission, nullptr);
-}
-
-TEST(Tools_GLTFLoader, KHRMaterialsIORAppliesToTransmission)
-{
-    GLTF::Model Model = LoadModelFromString(MakeGltfWithMaterials(R"([
-        {
-            "extensions": {
-                "KHR_materials_transmission": {
-                    "transmissionFactor": 0.5
-                },
-                "KHR_materials_ior": {
-                    "ior": 1.33
-                }
-            }
-        },
-        {
-            "extensions": {
-                "KHR_materials_ior": {
-                    "ior": 2.0
-                }
-            }
-        }
-    ])"));
-
-    ASSERT_EQ(Model.Materials.size(), size_t{2});
-    ASSERT_NE(Model.Materials[0].Transmission, nullptr);
-    EXPECT_FLOAT_EQ(Model.Materials[0].Transmission->IOR, 1.33f);
-    EXPECT_EQ(Model.Materials[1].Transmission, nullptr);
 }
 
 } // namespace

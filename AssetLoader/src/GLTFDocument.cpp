@@ -59,18 +59,47 @@ namespace GLTF
 namespace
 {
 
+// Converts an authored GLTF URI reference to a decoded file reference without
+// resolving it against the document directory. Percent escapes are decoded once;
+// decoded NUL characters are rejected. If decoding introduces a colon into the
+// first segment of a relative path, prepend "./" so it cannot become a URI scheme
+// or Windows drive (e.g. "image%3Ared.png" becomes "./image:red.png"). Colons in
+// the query or fragment do not affect this decision, so query-only and fragment-only
+// references keep their empty path. Used for both buffer and image references.
+bool DecodeFileReference(const std::string& URI, std::string* Path, void*)
+{
+    if (!tinygltf::URIDecode(URI, Path, nullptr) || Path->find('\0') != std::string::npos)
+        return false;
+
+    // Inspect only the authored first path segment. Colons in a query or
+    // fragment must not turn an empty path into "./". Find these boundaries
+    // before decoding: escaped '?' and '#' are filename characters.
+    const size_t FirstSegmentEnd = URI.find_first_of("/\\?#");
+    const bool   HasScheme       = URI.find(':') < FirstSegmentEnd;
+    if (!HasScheme)
+    {
+        std::string FirstSegment;
+        if (!tinygltf::URIDecode(URI.substr(0, FirstSegmentEnd), &FirstSegment, nullptr))
+            return false;
+
+        // Preserve a filename colon without creating a scheme or Windows drive.
+        // An escaped separator may have moved it out of the first segment.
+        if (FirstSegment.find(':') < FirstSegment.find_first_of("/\\"))
+            Path->insert(0, "./");
+    }
+    return true;
+}
+
 std::string DecodeURI(const std::string& URI)
 {
-    std::string DecodedURI;
-    if (tinygltf::URIDecode(URI, &DecodedURI, nullptr))
-        return DecodedURI;
-
-    return URI;
+    std::string Path;
+    return DecodeFileReference(URI, &Path, nullptr) ? Path : std::string{};
 }
 
 std::string GetImagePath(const std::string& BaseDir, const std::string& URI)
 {
-    return !URI.empty() ? FileSystem::SimplifyPath((BaseDir + DecodeURI(URI)).c_str()) : "";
+    const std::string Path = DecodeURI(URI);
+    return !Path.empty() ? FileSystem::SimplifyPath((BaseDir + Path).c_str()) : "";
 }
 
 } // namespace
@@ -139,7 +168,7 @@ Uint32 Document::GetMaterialCount() const
     return static_cast<Uint32>(gltf_model.materials.size());
 }
 
-bool Document::GetTextureSourceInfo(Uint32 TextureIndex, TextureSourceInfo& Source) const
+bool Document::GetTextureSourceInfo(Uint32 TextureIndex, TextureSourceInfo& Source, bool ResolvePath) const
 {
     const tinygltf::Model& gltf_model = GetModel();
     if (TextureIndex >= gltf_model.textures.size())
@@ -187,7 +216,9 @@ bool Document::GetTextureSourceInfo(Uint32 TextureIndex, TextureSourceInfo& Sour
 
     if (!gltf_image.uri.empty())
     {
-        Source.URI = GetImagePath(GetBaseDir(), gltf_image.uri);
+        Source.URI = ResolvePath ? GetImagePath(GetBaseDir(), gltf_image.uri) : DecodeURI(gltf_image.uri);
+        if (Source.URI.find('\0') != std::string::npos)
+            return false;
         return !Source.URI.empty();
     }
 
@@ -207,46 +238,11 @@ struct LoaderData
 
     std::vector<RefCntAutoPtr<IObject>> TexturesHold = {};
 
-    std::string BaseDir      = {};
-    bool        DecodeImages = true;
+    std::string BaseDir = {};
 
     DocumentLoadInfo::FileExistsCallbackType    FileExists    = nullptr;
     DocumentLoadInfo::ReadWholeFileCallbackType ReadWholeFile = nullptr;
 };
-
-bool IsImageFilePath(const std::string& FilePath)
-{
-    const size_t DotPos = FilePath.find_last_of('.');
-    if (DotPos == std::string::npos || DotPos + 1 >= FilePath.length())
-        return false;
-
-    const char* Ext = &FilePath[DotPos + 1];
-
-    static constexpr const char* ImageExtensions[] =
-        {
-            "png",
-            "jpg",
-            "jpeg",
-            "dds",
-            "ktx",
-            "ktx2",
-            "bmp",
-            "gif",
-            "tga",
-            "hdr",
-            "pic",
-            "pnm",
-            "ppm",
-            "pgm",
-        };
-    for (const char* ImageExt : ImageExtensions)
-    {
-        if (StrCmpNoCase(Ext, ImageExt) == 0)
-            return true;
-    }
-
-    return false;
-}
 
 bool LoadImageData(tinygltf::Image*     gltf_image,
                    const int            gltf_image_idx,
@@ -484,11 +480,6 @@ bool LoadImageDataNoDecode(tinygltf::Image*     gltf_image,
         return true;
     }
 
-    // At this point, a non-empty URI means an external image file. Leave it
-    // as URI-only metadata so higher-level loaders can fetch and decode it.
-    if (!gltf_image->uri.empty())
-        return true;
-
     if (image_data == nullptr || size <= 0)
     {
         if (error != nullptr)
@@ -510,9 +501,6 @@ bool FileExists(const std::string& abs_filename, void* user_data)
     if (LoaderData* pLoaderData = static_cast<LoaderData*>(user_data))
     {
         const std::string CacheId = FileSystem::SimplifyPath(abs_filename.c_str());
-
-        if (!pLoaderData->DecodeImages && IsImageFilePath(CacheId))
-            return true;
 
         if (pLoaderData->pResourceMgr != nullptr)
         {
@@ -547,14 +535,6 @@ bool ReadWholeFile(std::vector<unsigned char>* out,
     if (LoaderData* pLoaderData = static_cast<LoaderData*>(user_data))
     {
         const std::string CacheId = FileSystem::SimplifyPath(filepath.c_str());
-
-        if (!pLoaderData->DecodeImages && IsImageFilePath(CacheId))
-        {
-            // TinyGLTF requires non-empty data before it calls the image
-            // loader. The no-decode image callback will leave URI images empty.
-            out->assign(1, 0);
-            return true;
-        }
 
         if (pLoaderData->pResourceMgr != nullptr)
         {
@@ -634,36 +614,53 @@ Document::Document(const DocumentLoadInfo& LoadInfo) :
         LOG_WARNING_MESSAGE("Texture cache is ignored when resource manager is used");
 
     Callbacks::LoaderData LoaderData{LoadInfo.pTextureCache, LoadInfo.pResourceManager};
-    LoaderData.BaseDir       = m_BaseDir;
-    LoaderData.DecodeImages  = LoadInfo.DecodeImages;
+    // Image callbacks must derive the same cache key as the file callbacks.
+    // Custom resolvers receive unjoined paths when external resolution is disabled.
+    LoaderData.BaseDir       = LoadInfo.ResolveExternalPaths ? m_BaseDir : std::string{};
     LoaderData.FileExists    = LoadInfo.FileExistsCallback;
     LoaderData.ReadWholeFile = LoadInfo.ReadWholeFileCallback;
 
     tinygltf::TinyGLTF gltf_context;
+    gltf_context.SetLoadExternalImages(LoadInfo.DecodeImages);
     gltf_context.SetImageLoader(LoadInfo.DecodeImages ? Callbacks::LoadImageData : Callbacks::LoadImageDataNoDecode, &LoaderData);
-    tinygltf::FsCallbacks fsCallbacks = {};
-    fsCallbacks.ExpandFilePath        = tinygltf::ExpandFilePath;
-    fsCallbacks.FileExists            = Callbacks::FileExists;
-    fsCallbacks.ReadWholeFile         = Callbacks::ReadWholeFile;
-    fsCallbacks.WriteWholeFile        = tinygltf::WriteWholeFile;
-    fsCallbacks.user_data             = &LoaderData;
-    gltf_context.SetFsCallbacks(fsCallbacks);
+    tinygltf::FsCallbacks fsCallbacks  = {};
+    fsCallbacks.ExpandFilePath         = tinygltf::ExpandFilePath;
+    fsCallbacks.FileExists             = Callbacks::FileExists;
+    fsCallbacks.ReadWholeFile          = Callbacks::ReadWholeFile;
+    fsCallbacks.WriteWholeFile         = tinygltf::WriteWholeFile;
+    fsCallbacks.user_data              = &LoaderData;
+    fsCallbacks.resolve_external_paths = LoadInfo.ResolveExternalPaths;
 
-    bool   binary = false;
-    size_t extpos = m_FileName.rfind('.', m_FileName.length());
-    if (extpos != std::string::npos)
-    {
-        binary = (m_FileName.substr(extpos + 1, m_FileName.length() - extpos) == "glb");
-    }
+    std::string            error;
+    tinygltf::URICallbacks uriCallbacks{};
+    uriCallbacks.decode = DecodeFileReference;
+    if (!gltf_context.SetURICallbacks(uriCallbacks, &error))
+        LOG_ERROR_AND_THROW("Failed to configure GLTF URI callbacks: ", error);
+    if (!gltf_context.SetFsCallbacks(fsCallbacks, &error))
+        LOG_ERROR_AND_THROW("Failed to configure GLTF filesystem callbacks: ", error);
 
-    std::string error;
     std::string warning;
 
-    bool fileLoaded = false;
-    if (binary)
-        fileLoaded = gltf_context.LoadBinaryFromFile(m_pModel.get(), &error, &warning, m_FileName.c_str());
-    else
-        fileLoaded = gltf_context.LoadASCIIFromFile(m_pModel.get(), &error, &warning, m_FileName.c_str());
+    // Read the root once, without consulting the external-image cache. Redirected
+    // URLs and filesystem names need not have an extension matching their contents.
+    // Use the same callback instance for root and dependencies: it may retain read state.
+    std::vector<unsigned char> Data;
+    const bool                 Read = LoaderData.ReadWholeFile ?
+        LoaderData.ReadWholeFile(m_FileName.c_str(), Data, error) :
+        Callbacks::ReadWholeFile(&Data, &error, m_FileName, nullptr);
+    if (!Read)
+        LOG_ERROR_AND_THROW("Failed to read gltf file ", m_FileName, ": ", error);
+    if (Data.empty() || Data.size() > (std::numeric_limits<unsigned int>::max)())
+        LOG_ERROR_AND_THROW("Invalid gltf document size: ", Data.size());
+
+    const size_t      Separator = m_FileName.find_last_of("/\\");
+    const std::string BaseDir   = Separator != std::string::npos ? m_FileName.substr(0, Separator + 1) : std::string{};
+    const auto        Size      = static_cast<unsigned int>(Data.size());
+    // Only select the parser here; TinyGLTF validates the complete GLB header.
+    const bool IsBinary   = Data.size() >= 4 && std::memcmp(Data.data(), "glTF", 4) == 0;
+    const bool fileLoaded = IsBinary ?
+        gltf_context.LoadBinaryFromMemory(m_pModel.get(), &error, &warning, Data.data(), Size, BaseDir) :
+        gltf_context.LoadASCIIFromString(m_pModel.get(), &error, &warning, reinterpret_cast<const char*>(Data.data()), Size, BaseDir);
     if (!fileLoaded)
     {
         LOG_ERROR_AND_THROW("Failed to load gltf file ", m_FileName, ": ", error);

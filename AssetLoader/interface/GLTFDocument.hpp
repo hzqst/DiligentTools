@@ -71,13 +71,19 @@ struct DocumentLoadInfo
     using FileExistsCallbackType    = std::function<bool(const char* FilePath)>;
     using ReadWholeFileCallbackType = std::function<bool(const char* FilePath, std::vector<unsigned char>& Data, std::string& Error)>;
 
-    /// File name.
+    /// File path, or URI resolved by the file callbacks.
+    /// The parser is selected from the document bytes, independently of the name.
+    /// The name is preserved for callbacks and external-reference resolution.
     const char* FileName = nullptr;
 
     /// Optional callback function that will be called by the loader to check if the file exists.
+    /// External file references have their GLTF URI escaping decoded once before
+    /// path resolution. The callback must not percent-decode the resulting path again.
     FileExistsCallbackType FileExistsCallback = nullptr;
 
     /// Optional callback function that will be called by the loader to read the whole file.
+    /// The root FileName is passed unchanged. External file paths use the same
+    /// decoding convention as FileExistsCallback.
     ReadWholeFileCallbackType ReadWholeFileCallback = nullptr;
 
     /// Optional texture cache to use when loading images referenced by the document.
@@ -90,12 +96,18 @@ struct DocumentLoadInfo
     ///
     /// When this is false, the document still parses image and texture metadata.
     /// Images stored in buffer views remain addressable through tinygltf::Image::bufferView
-    /// without duplicating their bytes in tinygltf::Image::image. External image files with
-    /// known image extensions are not read by the document loader and remain addressable
-    /// through tinygltf::Image::uri. Embedded data URI images are copied into
+    /// without duplicating their bytes in tinygltf::Image::image. External images are not
+    /// read by the document loader, regardless of their URI or file extension, and remain
+    /// addressable through tinygltf::Image::uri. Embedded data URI images are copied into
     /// tinygltf::Image::image as encoded image bytes because tinygltf supplies them
     /// through temporary callback storage.
     bool DecodeImages = true;
+
+    /// Resolve external file paths against the document directory and search the filesystem.
+    /// Set false with custom file callbacks that perform their own resolution. Callbacks
+    /// then receive decoded references without joining, expansion, or fallback searches.
+    /// The initial FileName is passed unchanged in either mode.
+    bool ResolveExternalPaths = true;
 };
 
 /// Resolved texture source referenced by a GLTF texture.
@@ -110,7 +122,8 @@ struct TextureSourceInfo
     /// Index in tinygltf::Model::samplers.
     int SamplerIndex = -1;
 
-    /// Resolved external image URI. Empty for embedded image data.
+    /// External image path; resolved against the document directory when requested. Empty for embedded data.
+    /// GLTF URI escaping has already been decoded once; do not percent-decode this path again.
     std::string URI;
 
     /// Pointer to encoded image data for embedded buffer-view or data URI images.
@@ -146,7 +159,9 @@ public:
     /// Embedded buffer-view spans are owned by the document buffers. Embedded data URI
     /// spans are owned by tinygltf::Image::image. In both cases the returned pointer
     /// remains valid only while the document is alive and unchanged.
-    bool GetTextureSourceInfo(Uint32 TextureIndex, TextureSourceInfo& Source) const;
+    /// Set ResolvePath to false to obtain the decoded external reference without
+    /// joining it to the document directory. Embedded data is unaffected.
+    bool GetTextureSourceInfo(Uint32 TextureIndex, TextureSourceInfo& Source, bool ResolvePath = true) const;
 
 private:
     std::string m_FileName;

@@ -33,6 +33,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 using namespace Diligent;
@@ -106,33 +107,6 @@ template <typename DstType, bool Normalize, typename SrcType>
 DstType ExpectedConvert(SrcType Src)
 {
     return static_cast<DstType>(Src);
-}
-
-template <>
-Uint8 ExpectedConvert<Uint8, true, Float32>(Float32 Src)
-{
-    const Float32 Value = std::max(0.f, std::min(Src * 255.f + 0.5f, 255.f));
-    return static_cast<Uint8>(Value);
-}
-
-template <>
-Uint8 ExpectedConvert<Uint8, false, Float32>(Float32 Src)
-{
-    return ExpectedConvert<Uint8, true>(Src);
-}
-
-template <>
-Int8 ExpectedConvert<Int8, true, Float32>(Float32 Src)
-{
-    const Float32 Round = Src > 0.f ? +0.5f : -0.5f;
-    const Float32 Value = std::max(-127.f, std::min(Src * 127.f + Round, 127.f));
-    return static_cast<Int8>(Value);
-}
-
-template <>
-Int8 ExpectedConvert<Int8, false, Float32>(Float32 Src)
-{
-    return ExpectedConvert<Int8, true>(Src);
 }
 
 template <>
@@ -289,6 +263,76 @@ void TestWriteDefaultType()
     }
 }
 
+template <VALUE_TYPE SrcType, VALUE_TYPE DstType>
+void TestNormalizedWrite(const std::vector<typename VALUE_TYPE2CType<SrcType>::CType>& Src,
+                         const std::vector<typename VALUE_TYPE2CType<DstType>::CType>& Expected,
+                         bool                                                          SrcNormalized = false)
+{
+    using Dst = typename VALUE_TYPE2CType<DstType>::CType;
+
+    ASSERT_TRUE(GLTF::VertexDataConverter::IsConversionSupported(SrcType, DstType));
+    std::vector<Dst> Actual(Src.size());
+    ASSERT_TRUE(GLTF::VertexDataConverter::Write({Src.data(), SrcType, 1, sizeof(Src[0]),
+                                                  Actual.data(), DstType, 1, sizeof(Dst),
+                                                  static_cast<Uint32>(Src.size()), SrcNormalized, true}));
+    EXPECT_EQ(Actual, Expected);
+}
+
+// Compare the entire destination with single-vertex writes, including untouched alpha, padding and guard bytes.
+void TestPackedVertexStream(VALUE_TYPE DstType,
+                            Uint32     Components,
+                            Uint32     Count,
+                            Uint32     SrcStride,
+                            Uint32     DstStride,
+                            Uint32     SrcOffset = 1,
+                            Uint32     DstOffset = 3)
+{
+    SCOPED_TRACE(::testing::Message() << "Count " << Count << ", strides " << SrcStride << "/" << DstStride
+                                      << ", offsets " << SrcOffset << "/" << DstOffset);
+
+    constexpr float Values[] = {-2.f, -1.f, -0.5f, -0.125f, 0.f, 0.25f, 0.5f, 0.75f, 1.f, 1.5f, 0.001f};
+
+    // End the packed source at the allocation boundary so ASan detects overreads.
+    std::vector<Uint8> Src(SrcOffset + Count * SrcStride, 0xCD);
+    std::vector<Uint8> Actual(DstOffset + Count * DstStride + 16);
+    for (size_t i = 0; i < Actual.size(); ++i)
+    {
+        Actual[i] = static_cast<Uint8>(i + 1);
+    }
+
+    std::vector<Uint8> Expected = Actual;
+    for (Uint32 i = 0; i < Count; ++i)
+    {
+        const size_t Offset = SrcOffset + i * SrcStride;
+        for (Uint32 c = 0; c < Components; ++c)
+        {
+            WriteValue(Src, Offset + c * sizeof(float), Values[(i * Components + c) % std::size(Values)]);
+        }
+        ASSERT_TRUE(GLTF::VertexDataConverter::Write({Src.data() + Offset, VT_FLOAT32, Components, SrcStride,
+                                                      Expected.data() + DstOffset + i * DstStride, DstType, 4, DstStride,
+                                                      1, false, true}));
+    }
+
+    ASSERT_TRUE(GLTF::VertexDataConverter::Write({Src.data() + SrcOffset, VT_FLOAT32, Components, SrcStride,
+                                                  Actual.data() + DstOffset, DstType, 4, DstStride,
+                                                  Count, false, true}));
+    EXPECT_EQ(Actual, Expected);
+}
+
+template <VALUE_TYPE DstType>
+void TestPackedFloat4(const std::array<float, 16>&                                     Src,
+                      bool                                                             Normalized,
+                      const std::array<typename VALUE_TYPE2CType<DstType>::CType, 16>& Expected)
+{
+    using Dst = typename VALUE_TYPE2CType<DstType>::CType;
+
+    std::array<Dst, 16> Actual{};
+    ASSERT_TRUE(GLTF::VertexDataConverter::Write({Src.data(), VT_FLOAT32, 4, 4 * sizeof(float),
+                                                  Actual.data(), DstType, 4, 4 * sizeof(Dst),
+                                                  4, false, Normalized}));
+    EXPECT_EQ(Actual, Expected);
+}
+
 } // namespace
 
 TEST(Tools_GLTFVertexDataConverter, WritesEverySupportedTypePair)
@@ -309,6 +353,51 @@ TEST(Tools_GLTFVertexDataConverter, WritesEverySupportedTypePairWhenSourceHasMor
 TEST(Tools_GLTFVertexDataConverter, WritesEverySupportedNormalizedTypePairWhenSourceHasMoreComponents)
 {
     TestWriteAllSupportedTypePairs<true>(4, 3);
+}
+
+// Check saturation and halfway rounding at both destination widths.
+TEST(Tools_GLTFVertexDataConverter, PacksNormalizedFloats)
+{
+    const std::vector<float> Values{-2.f, -1.f, -0.5f, 0.f, 0.5f, 1.f, 2.f};
+    TestNormalizedWrite<VT_FLOAT32, VT_INT8>(Values, {-127, -127, -64, 0, 64, 127, 127});
+    TestNormalizedWrite<VT_FLOAT32, VT_INT16>(Values, {-32767, -32767, -16384, 0, 16384, 32767, 32767});
+    TestNormalizedWrite<VT_FLOAT32, VT_UINT8>(Values, {0, 0, 0, 0, 128, 255, 255});
+    TestNormalizedWrite<VT_FLOAT32, VT_UINT16>(Values, {0, 0, 0, 0, 32768, 65535, 65535});
+}
+
+// Rescale normalized inputs across widths and signs. Matching formats preserve both SNORM encodings of -1.
+TEST(Tools_GLTFVertexDataConverter, RescalesNormalizedIntegers)
+{
+    TestNormalizedWrite<VT_UINT16, VT_UINT8>({0, 128, 129, 32767, 32768, 65535}, {0, 0, 1, 127, 128, 255}, true);
+    TestNormalizedWrite<VT_UINT8, VT_UINT16>({0, 1, 128, 255}, {0, 257, 32896, 65535}, true);
+    TestNormalizedWrite<VT_INT8, VT_INT16>({-128, -127, 0, 64, 127}, {-32767, -32767, 0, 16513, 32767}, true);
+    TestNormalizedWrite<VT_INT16, VT_INT8>({-32768, -32767, -16384, 16384, 32767}, {-127, -127, -64, 64, 127}, true);
+    TestNormalizedWrite<VT_INT16, VT_UINT16>({-32768, -1, 0, 16336, 32767}, {0, 0, 0, 32672, 65535}, true);
+    TestNormalizedWrite<VT_UINT16, VT_INT16>({0, 32768, 65535}, {0, 16384, 32767}, true);
+    TestNormalizedWrite<VT_INT16, VT_INT16>({-32768, -32767, 32767}, {-32768, -32767, 32767}, true);
+}
+
+// Raw integer inputs carry numeric values, even when the component types match.
+TEST(Tools_GLTFVertexDataConverter, DistinguishesRawAndNormalizedValues)
+{
+    TestNormalizedWrite<VT_INT16, VT_INT16>({-2, -1, 0, 1, 2}, {-32767, -32767, 0, 32767, 32767});
+    TestNormalizedWrite<VT_UINT8, VT_UINT16>({0, 1, 255}, {0, 65535, 65535});
+
+    const float        Joints[] = {0.f, 1.f, 42.f, 255.f};
+    std::vector<Uint8> Packed(4);
+    ASSERT_TRUE(GLTF::VertexDataConverter::Write({Joints, VT_FLOAT32, 4, sizeof(Joints),
+                                                  Packed.data(), VT_UINT8, 4, 4,
+                                                  1}));
+    EXPECT_EQ(Packed, (std::vector<Uint8>{0, 1, 42, 255}));
+}
+
+// Ignoring the destination flag must preserve source decoding, half bits, and raw integer casts.
+TEST(Tools_GLTFVertexDataConverter, IgnoresUnsupportedDestinationNormalization)
+{
+    TestNormalizedWrite<VT_UINT8, VT_FLOAT32>({0, 255}, {0.f, 1.f}, true);
+    TestNormalizedWrite<VT_FLOAT16, VT_FLOAT16>({0x8000, 0x7E01}, {0x8000, 0x7E01}, true);
+    TestNormalizedWrite<VT_FLOAT32, VT_INT32>({-42.5f, 3.5f}, {-42, 3});
+    TestNormalizedWrite<VT_FLOAT32, VT_UINT32>({0.5f, 42.5f}, {0, 42});
 }
 
 TEST(Tools_GLTFVertexDataConverter, CopiesFloat16BitsWithUnalignedStrides)
@@ -600,4 +689,60 @@ TEST(Tools_GLTFVertexDataConverter, WriteDefaultRejectsInvalidAttribs)
         Attribs.DstElementStride = sizeof(Float32) * (NumComponents - 1);
         EXPECT_FALSE(GLTF::VertexDataConverter::WriteDefault(Attribs));
     }
+}
+
+// Exercise every block remainder and all combinations of source and destination alignment.
+TEST(Tools_GLTFVertexDataConverter, PackedNormalizedVertexStreams)
+{
+    for (const VALUE_TYPE DstType : {VT_UINT8, VT_INT16})
+    {
+        SCOPED_TRACE(DstType);
+        const Uint32 DstStride = 4 * GetValueSize(DstType);
+        for (const Uint32 Components : {3u, 4u})
+        {
+            SCOPED_TRACE(Components);
+            const Uint32 SrcStride = Components * sizeof(float);
+            for (const Uint32 Count : {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 15u, 16u, 17u, 31u, 32u, 33u, 257u})
+            {
+                TestPackedVertexStream(DstType, Components, Count, SrcStride, DstStride);
+            }
+
+            // Nine vertices cover multiple blocks and a scalar tail for both formats.
+            for (Uint32 SrcOffset = 0; SrcOffset < 16; ++SrcOffset)
+            {
+                for (Uint32 DstOffset = 0; DstOffset < 16; ++DstOffset)
+                {
+                    TestPackedVertexStream(DstType, Components, 9, SrcStride, DstStride, SrcOffset, DstOffset);
+                }
+            }
+
+            // Vary each stride independently. The fourth float of a 16-byte RGB record is padding.
+            TestPackedVertexStream(DstType, Components, 9, SrcStride + 4, DstStride);
+            TestPackedVertexStream(DstType, Components, 9, SrcStride, DstStride + 3);
+            TestPackedVertexStream(DstType, Components, 9, SrcStride + 4, DstStride + 3);
+        }
+    }
+}
+
+// Full blocks of raw FLOAT4 data must be truncated without scaling or saturation.
+TEST(Tools_GLTFVertexDataConverter, PackedRawVertexStreams)
+{
+    TestPackedFloat4<VT_UINT8>({0.f, 0.5f, 1.f, 2.f, 3.5f, 7.f, 15.f, 31.f, 42.f, 63.f, 64.f, 127.f, 128.f, 192.f, 254.f, 255.f},
+                               false, {0, 0, 1, 2, 3, 7, 15, 31, 42, 63, 64, 127, 128, 192, 254, 255});
+    TestPackedFloat4<VT_INT16>({-32768.f, -256.f, -42.5f, -1.f, -0.5f, 0.f, 0.5f, 1.f, 2.f, 42.5f, 127.f, 255.f, 256.f, 512.f, 1024.f, 32767.f},
+                               false, {-32768, -256, -42, -1, 0, 0, 0, 1, 2, 42, 127, 255, 256, 512, 1024, 32767});
+}
+
+// Both formats have a rounding boundary at 0.5. NaNs map to the lower bound.
+TEST(Tools_GLTFVertexDataConverter, PackedNormalizedRounding)
+{
+    const float     Below = std::nextafter(0.5f, 0.f);
+    const float     Above = std::nextafter(0.5f, 1.f);
+    constexpr float Inf   = std::numeric_limits<float>::infinity();
+    constexpr float NaN   = std::numeric_limits<float>::quiet_NaN();
+    constexpr float Max   = std::numeric_limits<float>::max();
+
+    const std::array<float, 16> Values = {Below, 0.5f, Above, 0.f, -Below, -0.5f, -Above, -0.f, Inf, -Inf, NaN, -NaN, Max, -Max, 1.f, -1.f};
+    TestPackedFloat4<VT_UINT8>(Values, true, {127, 128, 128, 0, 0, 0, 0, 0, 255, 0, 0, 0, 255, 0, 255, 0});
+    TestPackedFloat4<VT_INT16>(Values, true, {16383, 16384, 16384, 0, -16383, -16384, -16384, 0, 32767, -32767, -32767, -32767, 32767, -32767, 32767, -32767});
 }

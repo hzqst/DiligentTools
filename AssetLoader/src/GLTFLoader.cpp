@@ -152,7 +152,7 @@ InputLayoutDescX VertexAttributesToInputLayout(const VertexAttributeDesc* pAttri
     for (Uint32 i = 0; i < NumAttributes; ++i)
     {
         const VertexAttributeDesc& Attrib       = pAttributes[i];
-        const bool                 IsNormalized = (Attrib.ValueType == VT_UINT8 || Attrib.ValueType == VT_INT8);
+        const bool                 IsNormalized = VertexDataConverter::ResolveNormalization(Attrib.ValueType, Attrib.IsNormalized);
         InputLayout.Add(i, Attrib.BufferId, Attrib.NumComponents, Attrib.ValueType, IsNormalized, Attrib.RelativeOffset);
     }
     return InputLayout;
@@ -451,6 +451,7 @@ Model::Model(const ModelCreateInfo& CI)
     for (size_t i = 0; i < NumVertexAttributes; ++i)
     {
         VertexAttributeDesc& Attrib = pDstVertAttribs[i];
+        Attrib.IsNormalized         = VertexDataConverter::ResolveNormalization(Attrib.ValueType, Attrib.IsNormalized);
 
         Uint32& ElementStride = VertexData.Strides[Attrib.BufferId];
         if (Attrib.RelativeOffset == VertexAttributeDesc{}.RelativeOffset)
@@ -1475,7 +1476,19 @@ Material LoadMaterial(const tinygltf::Model&     gltf_model,
                       const tinygltf::Material&  gltf_mat,
                       const MaterialLoadContext& LoadCtx)
 {
-    Material        Mat;
+    const tinygltf::ExtensionMap::const_iterator SpecGlossExtIt = gltf_mat.extensions.find("KHR_materials_pbrSpecularGlossiness");
+
+    Material::PBR_WORKFLOW Workflow = Material::PBR_WORKFLOW_METALL_ROUGH;
+    if (SpecGlossExtIt != gltf_mat.extensions.end())
+    {
+        Workflow = Material::PBR_WORKFLOW_SPEC_GLOSS;
+    }
+    else if (gltf_mat.extensions.find("KHR_materials_unlit") != gltf_mat.extensions.end())
+    {
+        Workflow = Material::PBR_WORKFLOW_UNLIT;
+    }
+
+    Material        Mat{Workflow};
     MaterialBuilder MatBuilder{Mat};
 
     auto FindTexture = [&MatBuilder, &gltf_model](const TextureAttributeDesc& Attrib, const tinygltf::ParameterMap& Mapping) {
@@ -1491,6 +1504,10 @@ Material LoadMaterial(const tinygltf::Model&     gltf_model,
         if (strcmp(Attrib.Name, NormalTextureName) == 0)
         {
             MatBuilder.GetShaderAttribs().NormalScale = static_cast<float>(tex_it->second.TextureScale());
+        }
+        else if (strcmp(Attrib.Name, OcclusionTextureName) == 0)
+        {
+            MatBuilder.GetShaderAttribs().OcclusionFactor = static_cast<float>(tex_it->second.TextureStrength());
         }
 
         return true;
@@ -1515,7 +1532,10 @@ Material LoadMaterial(const tinygltf::Model&     gltf_model,
             Factor = static_cast<float>(it->second.Factor());
         }
     };
-    ReadFactor(Mat.Attribs.RoughnessFactor, gltf_mat.values, "roughnessFactor");
+    if (Workflow != Material::PBR_WORKFLOW_SPEC_GLOSS)
+    {
+        ReadFactor(Mat.Attribs.RoughnessFactor, gltf_mat.values, "roughnessFactor");
+    }
     ReadFactor(Mat.Attribs.MetallicFactor, gltf_mat.values, "metallicFactor");
 
     auto ReadColorFactor = [](auto& Factor, const tinygltf::ParameterMap& Params, const char* Name) //
@@ -1559,8 +1579,6 @@ Material LoadMaterial(const tinygltf::Model&     gltf_model,
         }
     }
 
-    Mat.Attribs.Workflow = Material::PBR_WORKFLOW_METALL_ROUGH;
-
     ReadKhrTextureTransform(LoadCtx, gltf_mat.pbrMetallicRoughness.baseColorTexture.extensions, MatBuilder, BaseColorTextureName);
     ReadKhrTextureTransform(LoadCtx, gltf_mat.pbrMetallicRoughness.metallicRoughnessTexture.extensions, MatBuilder, MetallicRoughnessTextureName);
     ReadKhrTextureTransform(LoadCtx, gltf_mat.normalTexture.extensions, MatBuilder, NormalTextureName);
@@ -1569,48 +1587,38 @@ Material LoadMaterial(const tinygltf::Model&     gltf_model,
 
     // Extensions
 
-    // https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_unlit
+    if (SpecGlossExtIt != gltf_mat.extensions.end())
     {
-        auto ext_it = gltf_mat.extensions.find("KHR_materials_unlit");
-        if (ext_it != gltf_mat.extensions.end())
-        {
-            Mat.Attribs.Workflow = Material::PBR_WORKFLOW_UNLIT;
-        }
+        const tinygltf::Value& SpecGlossExt = SpecGlossExtIt->second;
+
+        // Discard the core fallback color and textures before loading the extension.
+        Mat.Attribs.BaseColorFactor = float4{1, 1, 1, 1};
+
+        auto ResetTexture = [&](const char* Name) {
+            const int TextureAttribIdx = LoadCtx.GetTextureAttributeIndex(Name);
+            if (TextureAttribIdx >= 0)
+            {
+                MatBuilder.SetTextureId(TextureAttribIdx, -1);
+                MatBuilder.ResetTextureAttrib(TextureAttribIdx);
+            }
+        };
+        ResetTexture(BaseColorTextureName);
+        ResetTexture(MetallicRoughnessTextureName);
+
+        LoadExtensionTexture(gltf_model, LoadCtx, SpecGlossExt, MatBuilder, SpecularGlossinessTextureName);
+        LoadExtensionTexture(gltf_model, LoadCtx, SpecGlossExt, MatBuilder, DiffuseTextureName);
+        LoadExtensionParameter(SpecGlossExt, "diffuseFactor", Mat.Attribs.BaseColorFactor);
+        LoadExtensionParameter(SpecGlossExt, "specularFactor", Mat.Attribs.SpecularFactor);
+        LoadExtensionParameter(SpecGlossExt, "glossinessFactor", Mat.Attribs.GlossinessFactor);
     }
 
+    // https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_ior
+    if (Mat.Attribs.Workflow == Material::PBR_WORKFLOW_METALL_ROUGH)
     {
-        auto ext_it = gltf_mat.extensions.find("KHR_materials_pbrSpecularGlossiness");
-        if (ext_it != gltf_mat.extensions.end())
+        const tinygltf::ExtensionMap::const_iterator IorExtIt = gltf_mat.extensions.find("KHR_materials_ior");
+        if (IorExtIt != gltf_mat.extensions.end())
         {
-            Mat.Attribs.Workflow = Material::PBR_WORKFLOW_SPEC_GLOSS;
-
-            const tinygltf::Value& SpecGlossExt = ext_it->second;
-
-            // KHR_materials_pbrSpecularGlossiness replaces the core
-            // metallic-roughness representation. Reset aliased core values so
-            // that optional extension properties use their own defaults rather
-            // than the fallback representation intended for clients that do not
-            // support the extension.
-            Mat.Attribs.BaseColorFactor = float4{1, 1, 1, 1};
-            Mat.Attribs.SpecularFactor  = float3{1, 1, 1};
-            Mat.Attribs.RoughnessFactor = 1; // Glossiness factor in this workflow.
-
-            auto ResetTexture = [&](const char* Name) {
-                const int TextureAttribIdx = LoadCtx.GetTextureAttributeIndex(Name);
-                if (TextureAttribIdx >= 0)
-                {
-                    MatBuilder.SetTextureId(TextureAttribIdx, -1);
-                    MatBuilder.ResetTextureAttrib(TextureAttribIdx);
-                }
-            };
-            ResetTexture(BaseColorTextureName);
-            ResetTexture(MetallicRoughnessTextureName);
-
-            LoadExtensionTexture(gltf_model, LoadCtx, SpecGlossExt, MatBuilder, SpecularGlossinessTextureName);
-            LoadExtensionTexture(gltf_model, LoadCtx, SpecGlossExt, MatBuilder, DiffuseTextureName);
-            LoadExtensionParameter(SpecGlossExt, "diffuseFactor", Mat.Attribs.BaseColorFactor);
-            LoadExtensionParameter(SpecGlossExt, "specularFactor", Mat.Attribs.SpecularFactor);
-            LoadExtensionParameter(SpecGlossExt, "glossinessFactor", Mat.Attribs.RoughnessFactor);
+            LoadExtensionParameter(IorExtIt->second, "ior", Mat.Attribs.IOR);
         }
     }
 
@@ -1710,18 +1718,11 @@ Material LoadMaterial(const tinygltf::Model&     gltf_model,
         auto ext_it = gltf_mat.extensions.find("KHR_materials_transmission");
         if (ext_it != gltf_mat.extensions.end())
         {
-            // Keep the alpha mode authored in the material instead of forcing BLEND.
             Mat.Transmission = std::make_unique<Material::TransmissionShaderAttribs>();
 
             const tinygltf::Value& TransExt = ext_it->second;
             LoadExtensionTexture(gltf_model, LoadCtx, TransExt, MatBuilder, TransmissionTextureName);
             LoadExtensionParameter(TransExt, "transmissionFactor", Mat.Transmission->Factor);
-
-            if (auto IorExtIt = gltf_mat.extensions.find("KHR_materials_ior");
-                IorExtIt != gltf_mat.extensions.end())
-            {
-                LoadExtensionParameter(IorExtIt->second, "ior", Mat.Transmission->IOR);
-            }
         }
     }
 
